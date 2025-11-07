@@ -9,3 +9,4 @@ KPOINTS
 dist/
 *.egg-info/
 build/
+definition.json

@@ -240,3 +240,126 @@ def get_select_chain(
             first_hydrogen = False
 
     return selection
+
+def map_ions(
+    poscar_a: Poscar,
+    poscar_b: Poscar,
+    manual_map: dict[float: float] | None = None,
+    high_c_cutoff: float = 0.5, # Ångstrom
+    detailed: bool = False, # Sort the matches into high and low confidence groups
+    mode: str = "Cartesian"
+) -> dict | tuple[dict,dict]:
+
+    poscar_a = deepcopy(poscar_a)
+    poscar_b = deepcopy(poscar_b)
+
+    if mode.lower()[0] == "c":
+        poscar_a._convert_to_cartesian()
+        poscar_b._convert_to_cartesian()
+
+    elif mode.lower()[0] == "d":
+        poscar_a._convert_to_direct()
+        poscar_b._convert_to_direct()
+
+    else:
+        raise RuntimeError("Unknown mode selected")
+    
+    high_c_matches = dict()
+    low_c_matches = dict()
+
+    # For each ion in a, find its equivalent in b
+    for i_a, ion_a in poscar_a.ions:
+        # If this ion is manually specified, continue
+        if i_a in list(manual_map.keys()):
+            continue
+        # Start by getting the shortest distances of the b ions to the a ion
+        poscar_b_centered = get_centered_around(poscar_b, ion_a.position, poscar_a.mode)
+        
+        # Then, filter it to ions of the same species
+        filtered_ions = Ions()
+        filtered_indices = []
+        for i_b, ion_b in poscar_b_centered.ions:
+            # Skip if the species differs
+            if ion_b.species != ion_a.species:
+                continue
+            # Skip if manually specified
+            if i_b in list(manual_map.values()):
+                continue
+            filtered_ions.append(ion_b, i_b)
+            filtered_indices.append(i_b)
+
+        copy_filtered_ions = list(filtered_ions)
+        copy_filtered_indices = list(filtered_indices)
+        
+        # Then, find distance from the filtered b ions to the a ion
+        ion_delta_d = []
+        ion_index = []
+        for i_b, (_, ion_b) in zip(filtered_indices, filtered_ions):
+            ion_delta_d.append(np.sqrt(np.sum((ion_a.position-ion_b.position)**2)))
+            ion_index.append(i_b)
+
+        # The one with the shortest distance is likely the match, but see if it falls
+        # under a certain length to be more certain, these will be high confidence matches
+        lowest_delta_d = min(ion_delta_d)
+        lowest_delta_i = ion_index[ion_delta_d.index(lowest_delta_d)]
+
+        if lowest_delta_d <= high_c_cutoff:
+            high_c_matches[i_a] = lowest_delta_i
+
+        # If it's over the limit, add it to the low confidence matches
+        # These have lower confidence and will likely benefit from manual intervention
+        else:
+            low_c_matches[i_a] = lowest_delta_i
+
+    # Apply any manual mappings
+    if manual_map is not None:
+        for ia, ib in manual_map.items():
+            low_c_matches[ia] = ib
+
+    # Create a combined list
+    # This is guaranteed to not overwrite values, since the key always indexes upwards
+    all_matches = high_c_matches | low_c_matches
+
+    # Sanity checks
+    # Only one mapping per ion
+    duplicate_mappings_warning = False
+    duplicate_mappings_receiving_ion = []
+    for j,_ in poscar_b.ions:
+        if list(all_matches.values()).count(j) == 1:
+            continue
+        duplicate_mappings_warning = True
+        duplicate_mappings_receiving_ion.append(j)
+
+    # Missing mappings
+    missing_mappings_b = []
+    if duplicate_mappings_warning:
+        for j, _ in poscar_b.ions:
+            if j not in list(all_matches.values()):
+                missing_mappings_b.append(j)
+    
+    # Species changing
+    species_change_warning = False
+    species_change_pairs = []
+    for ia, ib in all_matches.items():
+        if poscar_a.ions[ia].species == poscar_b.ions[ib].species:
+            continue
+        species_change_warning = True
+        species_change_pairs.append((ia, ib))
+
+    if duplicate_mappings_warning:
+        err_str = "WARNING: Duplicate mappings for:\n"
+        for j in duplicate_mappings_receiving_ion:
+            for ia, ib in all_matches.items():
+                if j == ib:
+                    err_str += f"{ia}: {ib}\n"
+        if len(missing_mappings_b) > 0:
+            err_str += "WARNING: Missing mappings in final state for:\n"
+            for i in missing_mappings_b:
+                err_str += str(i) + '\n'
+        raise RuntimeError(err_str)
+
+    if not detailed:
+        return all_matches
+    else:
+        return (high_c_matches, low_c_matches)
+    
