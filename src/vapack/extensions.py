@@ -363,3 +363,14 @@ def map_ions(
     else:
         return (high_c_matches, low_c_matches)
     
+def reorder_ions(poscar, ion_map) -> Poscar:
+    poscar_copy = deepcopy(poscar)
+    first_ion = None
+    for ia, ib in ion_map.items():
+        if ia == ib:
+            continue
+        if poscar.ions[ia].species != poscar_copy.ions[ib].species:
+            raise RuntimeError("WARNING: Reordering will change ion species!")
+        poscar.ions[ia] = poscar_copy.ions[ib]
+    # Re-write the entire ion index
+    poscar.ions.indices = list(range(len(poscar.ions)))

@@ -115,8 +115,8 @@ class Ions(list[Ion]):
     # TODO: Revamp this to enforce a well kept index list by always having an index
     # associated with its corresponding ion
     def append(self, ion: Ion, index: int | None = None):
-        # Always append something so the entire iterator doesn't break
-        self.indices.append(index)
+        if index is not None:
+            self.indices.append(index)
         return super().append(ion)
 
     def pop(self, index: SupportsIndex = -1):

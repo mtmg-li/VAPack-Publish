@@ -364,15 +364,11 @@ def slabfreeze(
 )
 @click.option("--selective-dynamics", is_flag=True, default=True, help="Enable reading of selective dynamics tags")
 # @click.option(
-#     "--center/--no-center",
-#     default=False,
-#     help="Center the POSCARS about center of mass",
+#     "--boundary-resolver",
+#     help="How to resolve boundary cross cases",
+#     type=click.Choice(["first", "last"], case_sensitive=False),
 # )
-@click.option(
-    "--boundary-resolver",
-    help="How to resolve boundary cross cases",
-    type=click.Choice(["first", "last"], case_sensitive=False),
-)
+@click.option("--respect-boundaries", is_flag=True, default=False, help="Disable interpolations that would result in cell boundaries being crossed.")
 @click.option(
     "--dynamics-resolver",
     help="How to resolve disagreements between selective dynamics",
@@ -380,20 +376,27 @@ def slabfreeze(
 )
 @click.option("--verbose/--no-verbose", help="Print operation messages to stdout")
 @click.option("--write/--no-write", default=True, help="Enable/disable writing changes to disk.")
+@click.option("--manual-map", default=None, help="A munual mapping of some ions in the form '1:2, 3:4, 2:4, 4:1, ...'")
+@click.option("--automatic-map", default=True, help="Enable/disable remapping of ions in the event intended order changes between anchors.")
 def interpolate(
     file1: str,
     file2: str,
     images: int = 1,
-    # center: bool = False,
     selective_dynamics: bool = False,
-    boundary_resolver: str | None = None,
+    respect_boundaries: bool = False, # TODO: Not implemented
     dynamics_resolver: str | None = None,
+    automatic_map: bool = True,
+    manual_map: str = "",
     verbose: bool = False,
     write: bool = False,
 ):
     # Load the anchors
     poscar1 = Poscar.from_file(file1)
     poscar2 = Poscar.from_file(file2)
+
+    # Constrain the anchors to secure later assumptions
+    # poscar1._constrain()
+    # poscar2._constrain()
 
     # TODO: Check if the headers match
     # Make sure the files are in the same coordinate space
@@ -404,24 +407,20 @@ def interpolate(
     if len(poscar1.ions) != len(poscar2.ions):
         raise RuntimeError("Number of ions do not match!")
 
-    # Ensure no ions cross the unit cell boundaries
-    boundary_resolution_indices = []
-    # TODO: Pyright is being tricked into thinking this is an iterator for an Ion,
-    # not an iterator for an Ions. Figure out why.
-    for (i, ion1), (_, ion2) in zip(poscar1.ions, poscar2.ions):  # type: ignore
-        if (np.sign(ion1.position) * np.sign(ion2.position)).sum() != 3:
-            print(f"Warning: Ion {i} crossed boundary between anchors!")
-            boundary_resolution_indices += [i]
-
     # Template the output poscar image
     image_template = deepcopy(poscar1)
 
     # Disable selective dynamics unless told not to change it
-    if not (selective_dynamics):
+    if not selective_dynamics:
         image_template.selective_dynamics = False
 
+    # Reorder the final image to match the initial, keeping in mind a manual position map
+    if automatic_map:
+        manual_map_dict = {int(k): int(v) for (k,v) in [(g.split(':')) for g in manual_map.split(',')] }
+        map_dict = vext.map_ions(poscar1, poscar2, manual_map_dict, high_c_cutoff=0.5, detailed=False, mode="cartesian")
+        vext.reorder_ions(poscar2, map_dict)
+
     # Interpolate between ion positions and save to template
-    boundary_resolver_message_printed = False
     dynamics_resolver_message_printed = False
     for i in range(images + 2):
         # Erase the existing ion data in the template
@@ -430,26 +429,26 @@ def interpolate(
         for (j, ion1), (_, ion2) in zip(poscar1.ions, poscar2.ions):  # type: ignore
             new_ion = Ion()
             new_ion.species = ion1.species
-            # Handle edge cases where there'll be bad interpolation
-            if j in boundary_resolution_indices:
-                if not (boundary_resolver_message_printed):
-                    boundary_resolver_message_printed = True
-                    print(f'Resolving case on ion {j} with "{boundary_resolver}"')
-                if boundary_resolver == "first":
-                    if i < images + 1:
-                        new_ion.position = ion1.position
-                    else:
-                        new_ion.position = ion2.position
-                elif boundary_resolver == "last":
-                    if i == 0:
-                        new_ion.position = ion1.position
-                    else:
-                        new_ion.position = ion2.position
-            # For normal cases, go by normal linear interpolation
-            else:
-                new_ion.position = (
-                    ion1.position + (ion2.position - ion1.position) / (images + 1) * i
-                )
+
+            # Get a version of the ions in direct coordinates
+            ion_transformed = False
+            if poscar1.is_cartesian():
+                ion1._apply_transformation(np.linalg.inv(poscar1.lattice.transpose()))
+                ion2._apply_transformation(np.linalg.inv(poscar2.lattice.transpose()))
+                ion_transformed = True
+            
+            # If the change in distance is beyond half a lattice constant, add or subtract
+            # one lattice distance to make it the shortest distance
+            delta_d = np.abs(ion2.position - ion1.position)
+            ion2.position += 1.0 * (delta_d >= 0.5) * (2.0 * (ion2.position < ion1.position) - 1.0)
+            if ion_transformed:
+                ion1._apply_transformation(poscar1.lattice.transpose())
+                ion2._apply_transformation(poscar2.lattice.transpose())
+
+            # Get the interpolated positions
+            new_ion.position = (
+                ion1.position + (ion2.position - ion1.position) / (images + 1) * i
+            )
             # Add selective dynamics tags if appropriate
             if selective_dynamics:
                 if not (
